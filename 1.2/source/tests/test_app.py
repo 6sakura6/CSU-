@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from core import (Settings, PunchStatus, SHANGHAI, server_batch, now_cn, AppError,
+from core import (Settings, PunchStatus, SHANGHAI, SERVICE_URL, server_batch, now_cn, AppError,
                   Cancelled, find_punch_menu, resolve_menu_url, ManualLocation, parse_coordinate)
 from storage import Store, crypt, SingleInstance
 from browser import BrowserRunner, safe_login_url, valid_location
@@ -409,7 +409,7 @@ class BrowserIntegrationTests(unittest.TestCase):
             self.runner.perform(self.context, False)
         self.assertEqual(self.state['submitted'], 0)
 
-    def login_fixture(self, reject=False, captcha=False):
+    def login_fixture(self, reject=False, captcha=False, success_url="https://zhxg.csu.edu.cn/znzhxgpt_h5/"):
         self.store.save_credentials('offline-account', 'fixture-password')
         self.login_attempts = 0
         html = '''<!doctype html><meta charset="utf-8"><form id="pwdFromId">
@@ -420,7 +420,8 @@ class BrowserIntegrationTests(unittest.TestCase):
                 await fetch('/authserver/login-submit',{method:'POST'});
                 ACTION
             };</script>'''.replace('CAPTCHA', 'block' if captcha else 'none')
-        action = "document.querySelector('#error').innerText='用户名或密码错误';" if reject else "location.href='https://zhxg.csu.edu.cn/znzhxgpt_h5/';"
+        action = ("document.querySelector('#error').innerText='用户名或密码错误';" if reject
+                  else f"location.href={json.dumps(success_url)};")
         html = html.replace('ACTION', action)
         def route(request_route):
             if request_route.request.url.endswith('login-submit'):
@@ -432,6 +433,91 @@ class BrowserIntegrationTests(unittest.TestCase):
         page = self.context.new_page()
         page.goto('https://ca.csu.edu.cn/authserver/login')
         return page
+
+    def login_entry_fixture(self, *, repeat_form=False, require_agreement=False):
+        school_root = SERVICE_URL.split('#', 1)[0]
+        entry_url = school_root + '?fixture=after-cas#/pages/login/entry?from=login'
+        self.login_fixture(success_url=entry_url)
+        self.entry_clicks = 0
+        cas_url = 'https://ca.csu.edu.cn/authserver/login'
+        resume_url = cas_url + '?service=https%3A%2F%2Fzhxg.csu.edu.cn%2Ffdcwonsun%2Fcaslogin_h5.jsp'
+        entry_html = '''<!doctype html><meta charset="utf-8">
+            <div class="entry_actions" hidden>
+                <button class="btn_primary"><span>统一身份认证登录</span></button>
+                <button onclick="location.hash='/pages/login/other'">其他人员登录</button>
+                <input id="agreement" type="checkbox" hidden>
+            </div><script>
+                location.hash = '/pages/login/entry?from=login';
+                const actions = document.querySelector('.entry_actions');
+                const sso = actions.querySelector('.btn_primary');
+                if (__REQUIRE_AGREEMENT__ && !localStorage.getItem('fixture-agreed')) {
+                    const agreement = document.querySelector('#agreement');
+                    agreement.hidden = false;
+                    sso.classList.add('btn_primary--disabled');
+                    agreement.onchange = () => {
+                        localStorage.setItem('fixture-agreed', '1');
+                        sso.classList.remove('btn_primary--disabled');
+                    };
+                }
+                setTimeout(() => { actions.hidden = false; }, 100);
+                sso.onclick = async () => {
+                    const response = await fetch('/fixture-sso-entry', {method:'POST'});
+                    location.replace((await response.json()).url);
+                };
+            </script>'''.replace('__REQUIRE_AGREEMENT__', json.dumps(require_agreement))
+
+        def school_entry(route):
+            if self.login_attempts == 0:
+                route.fulfill(body=entry_html, content_type='text/html; charset=utf-8')
+            else:
+                route.fulfill(body=FIXTURE.replace('__TARGET_ROUTE__', json.dumps(self.state['route']))
+                              .replace('__USE_GEO__', 'false'), content_type='text/html; charset=utf-8')
+
+        def select_sso(route):
+            self.entry_clicks += 1
+            route.fulfill(json={'url': resume_url if self.login_attempts else cas_url})
+
+        self.context.route(school_root, school_entry)
+        self.context.route(school_root + '*fixture=after-cas', lambda route:
+                           route.fulfill(body=entry_html, content_type='text/html; charset=utf-8'))
+        self.context.route('https://zhxg.csu.edu.cn/fixture-sso-entry', select_sso)
+        if not repeat_form:
+            self.context.route(resume_url, lambda route: route.fulfill(
+                body=f'<script>setTimeout(() => location.replace({json.dumps(SERVICE_URL)}), 900);</script>',
+                content_type='text/html; charset=utf-8'))
+
+    def test_auto_login_continues_through_school_login_entry(self):
+        self.login_entry_fixture()
+        result = self.runner.perform(self.context, True)
+        self.assertEqual(result.code, 'checked')
+        self.assertEqual(self.entry_clicks, 2)
+        self.assertEqual(self.login_attempts, 1)
+        self.assertGreater(self.state['queried'], 0)
+        self.assertEqual(self.state['submitted'], 0)
+
+    def test_school_login_entry_does_not_resubmit_credentials(self):
+        self.login_entry_fixture(repeat_form=True)
+        with self.assertRaises(AppError) as caught:
+            self.runner.perform(self.context, True)
+        self.assertEqual(caught.exception.code, 'login_loop')
+        self.assertEqual(self.entry_clicks, 2)
+        self.assertEqual(self.login_attempts, 1)
+
+    def test_school_login_entry_waits_for_user_agreement(self):
+        self.login_entry_fixture(require_agreement=True)
+
+        def confirm_agreement(message, *args):
+            self.logs.append(message)
+            if '用户服务协议' in message:
+                self.assertEqual(self.entry_clicks, 0)
+                self.context.pages[-1].locator('#agreement').click()
+
+        self.runner.log = confirm_agreement
+        result = self.runner.perform(self.context, True)
+        self.assertEqual(result.code, 'checked')
+        self.assertEqual(sum('用户服务协议' in message for message in self.logs), 1)
+        self.assertEqual(self.entry_clicks, 2)
+        self.assertEqual(self.login_attempts, 1)
 
     def test_auto_login_with_hidden_duplicate_forms(self):
         page = self.login_fixture()

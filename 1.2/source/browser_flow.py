@@ -234,25 +234,53 @@ class BrowserFlow:
         page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
         deadline = time.monotonic() + 90
         tried_login = False
+        clicked_login_entry = False
+        agreement_notified = False
         redirected_to_target = False
         expected = route_key(target_url)
         while time.monotonic() < deadline:
             self.check_cancel()
-            parts = urlsplit(page.url)
+            current_url = page.url
+            parts = urlsplit(current_url)
+            current_route = route_key(current_url)
             if parts.hostname == "ca.csu.edu.cn":
                 if tried_login:
-                    raise AppError("login_loop", "登录后再次要求认证，请检查账户或在浏览器验证。", True)
+                    # A valid CAS session may pass through this URL before returning to the app.
+                    if not safe_login_url(current_url) or self.visible(
+                            page.locator("#userNameLogin_a, #pwdFromId #login_submit")):
+                        raise AppError("login_loop", "登录后再次要求认证，请检查账户或在浏览器验证。", True)
+                    self.pause(page, 0.5)
+                    continue
                 self.login(page)
                 tried_login = True
+                clicked_login_entry = False
                 deadline = time.monotonic() + 90
                 continue
             if parts.hostname != "zhxg.csu.edu.cn":
                 raise AppError("unexpected_page", "打开了非预期站点，已停止自动操作。", True)
+
+            if (f"{parts.scheme}://{parts.netloc}" == SCHOOL_ORIGIN
+                    and parts.path == "/znzhxgpt_h5/" and current_route == "/pages/login/entry"
+                    and not clicked_login_entry):
+                entry = self.visible(page.get_by_text("统一身份认证登录", exact=True))
+                if entry:
+                    # Both buttons on this page share the same agreement state.
+                    if self.visible(page.locator(".entry_actions .btn_primary--disabled")):
+                        if not agreement_notified:
+                            self.log("请在浏览器阅读并确认学校的用户服务协议与隐私政策，确认后将继续登录。", "attention")
+                            agreement_notified = True
+                            deadline = max(deadline, time.monotonic() + self.settings.manual_wait_seconds)
+                    elif page.url == current_url:
+                        self.check_cancel()
+                        entry.click()
+                        clicked_login_entry = True
+                        self.log("已点击学工系统的统一身份认证登录，等待返回。")
+
             if "/pages/login/" in parts.fragment or "/fdcwonsun/" in parts.path:
                 # Do not interrupt the callback while it exchanges credentials and loads roles.
                 self.pause(page, 0.5)
                 continue
-            if route_key(page.url) != expected:
+            if current_route != expected:
                 if not redirected_to_target and not parts.query:
                     page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
                     redirected_to_target = True
